@@ -1,14 +1,14 @@
-# music-remover
+# music-remover // مزيل الموسيقا
 
 Removes instrumental music from audio and video files, keeping vocals/speech.
 Built in Blood (`package.blood` + `main.blood`), with a native Blood GUI in `gui/`.
-
+يزيل الموسيقا من المقاطع الصوتية او الفيديوهات ويبقي الحديث البشري, صُنع بواسطة لغة blood
 - Separation: Demucs, model `htdemucs`, `--two-stems=vocals --overlap 0.1`.
 - Audio extraction, encoding, and video muxing: ffmpeg / ffprobe.
 - GUI: Blood `ui` / `ui.app` (Windows Win32/D3D12/DirectWrite); the binaries bundle no extra DLLs, but running the app still needs ffmpeg, ffprobe, and Demucs + PyTorch (via `uv` / Python — see [Requirements](#requirements)).
 - Written in Blood; compiles to `music_remover.exe` and `gui\music_remover_gui.exe` on Windows x86-64.
 
-## Requirements
+## Requirements // المتطلبات
 
 - Windows (built/tested for Windows x86-64).
 - `ffmpeg` and `ffprobe` on PATH.
