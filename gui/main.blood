@@ -1,0 +1,614 @@
+﻿namespace music_remover_gui
+
+@derive(Copy)
+enum Phase { Idle, Working, Done, Error }
+
+enum Msg {
+    InputEdited(str),
+    OutputEdited(str),
+    Start,
+    Tick,
+    PickInput,
+    PickOutput,
+    RevealResult,
+}
+
+struct State {
+    input: str,
+    output: str,
+    status: str,
+    phase: Phase,
+    running: bool,
+    status_file: str,
+    run_no: u64,
+    result_path: str,
+}
+
+// ---------------------------------------------------------------- pure helpers
+
+fn ext_lower(path: str) -> str {
+    let ext = std.path.extension_in(std.path.host_flavor(), path) catch { std.NotFound { .. } => return "unknown" }
+    std.text.ascii_lower_str(ext)
+}
+
+fn is_video_ext(ext: str) -> bool {
+    ext == "mp4" || ext == "m4v" || ext == "mkv" || ext == "mov" || ext == "webm"
+        || ext == "avi" || ext == "wmv" || ext == "flv" || ext == "ts" || ext == "mts"
+        || ext == "m2ts" || ext == "mpg" || ext == "mpeg" || ext == "ogv" || ext == "3gp"
+        || ext == "vob" || ext == "asf"
+}
+
+/// File name the CLI would pick by default: `song.mp3` -> `song.no-music.wav`,
+/// `clip.mov` -> `clip.no-music.mp4` (the GUI only guesses video vs audio by extension).
+fn default_output_name(input: str) -> str {
+    let flavor = std.path.host_flavor()
+    let base = std.path.file_name_in(flavor, input) catch { std.NotFound { .. } => input.clone() }
+    let name = if base.is_empty() { input.clone() } else { base }
+    let suffix = if is_video_ext(ext_lower(name)) { "no-music.mp4" } else { "no-music.wav" }
+    std.path.with_extension_in(flavor, name, suffix) catch { std.NotFound { .. } => return "output.no-music.wav" }
+}
+
+fn output_hint(input: str) -> str {
+    if input.is_empty() {
+        return "Leave empty to save next to your input with \".no-music\" added."
+    }
+    let name = default_output_name(input)
+    "Leave empty to save as ${name} next to your input."
+}
+
+fn parent_dir(path: str) -> Option<str> {
+    let t = path.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, t) catch { std.NotFound { .. } => return .None }
+    if parent.is_empty() || parent == t {
+        return .None
+    }
+    .Some(parent)
+}
+
+fn start_dir_for(input: str, output: str) -> Option<str> {
+    match parent_dir(input) {
+        .Some(dir) => .Some(dir)
+        .None => parent_dir(output)
+    }
+}
+
+/// Turn the CLI's `key=value` status text into (finished, phase, message, output).
+/// An empty text means the worker has not written anything yet.
+fn parse_status(text: str) -> (bool, Phase, str, str) {
+    let finished = false
+    let phase = Phase.Idle
+    let status = ""
+    let output = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if t == "phase=extracting" {
+            phase = .Working
+            status = "Extracting the audio track..."
+        } else if t == "phase=separating" {
+            phase = .Working
+            status = "Separating vocals from the music. This is the slow part."
+        } else if t == "phase=writing" {
+            phase = .Working
+            status = "Writing the cleaned-up file..."
+        } else if t == "done=ok" {
+            finished = true
+            phase = .Done
+            status = "Done!"
+        } else if t == "done=error" {
+            finished = true
+            phase = .Error
+            status = "Could not remove music."
+        } else if t.starts_with("output=") {
+            output = t[7u64..t.len()].clone()
+        } else if t.starts_with("error=") {
+            let err = t[6u64..t.len()].clone()
+            status = "Error: $err"
+        }
+    }
+    (finished, phase, status, output)
+}
+
+// ---------------------------------------------------------------- platform helpers
+
+fn dirname_of(path: str) -> str {
+    std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound { .. } => "." }
+}
+
+/// Locate `music_remover.exe` next to the GUI exe, or one directory above it.
+fn locate_cli() -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let self_exe = std.sys.Process.self_path()?
+    let dir = dirname_of(self_exe)
+    let flavor = std.path.host_flavor()
+    let beside = std.path.join_in(flavor, dir, "music_remover.exe")
+    if std.sys.Fs.exists(beside)? {
+        return .Some(beside)
+    }
+    let parent = dirname_of(dir)
+    let above = std.path.join_in(flavor, parent, "music_remover.exe")
+    if std.sys.Fs.exists(above)? {
+        return .Some(above)
+    }
+    .None
+}
+
+/// Create a fresh run directory, spawn the CLI detached, and return its status-file path.
+fn start_worker(input: str, output: str, run_no: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let found = try { locate_cli()? } catch { std.sys.IoError { .. } => return .None }
+    let .Some(cli) = found else {
+        return .None
+    }
+    let flavor = std.path.host_flavor()
+    let base = std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? ".")
+    let run_dir = std.path.join_in(flavor, base, "music-remover-gui-${std.sys.Process.pid()}-${run_no}")
+    let status_path = std.path.join_in(flavor, run_dir, "status.txt")
+    let log_path = std.path.join_in(flavor, run_dir, "worker.log")
+    try {
+        std.sys.Fs.make_dir_all(run_dir)?
+        std.sys.write_text(status_path, "")?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let cmd = std.sys.command(cli)
+    std.sys.arg(mut cmd, "--status")
+    std.sys.arg(mut cmd, status_path)
+    std.sys.arg(mut cmd, input)
+    if !output.trim().is_empty() {
+        std.sys.arg(mut cmd, output)
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.File { path: log_path, append: true },
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let spawned = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { .. } => return .None }
+    match std.sys.IoChild.detach(move spawned) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child, error: _ }) => std.sys.IoChild.abort(move child),
+    }
+    .Some(status_path)
+}
+
+extern service MrDialogSys {
+    @target(os = "windows")
+    fn open_media(title: [u8], dir: [u8], mut out: [u8]) -> i32 = "blood_mr_open_media"
+    @target(os = "windows")
+    fn save_media(title: [u8], dir: [u8], default_name: [u8], mut out: [u8]) -> i32 = "blood_mr_save_media"
+    @target(os = "windows")
+    fn reveal(path: [u8]) -> i32 = "blood_mr_reveal"
+}
+
+fn opt_view(v: Option<str>) -> view str from { v } {
+    match v {
+        .Some(s) => s
+        .None => ""
+    }
+}
+
+/// Native Windows "Open" dialog filtered to audio and video files.
+fn pick_input_file(start_dir: Option<str>) -> Option<str> needs { MrDialogSys } {
+    let out: [u8; 4096] = [0u8; 4096]
+    let n = MrDialogSys.open_media("Choose an audio or video file", opt_view(start_dir), mut out)
+    if n <= 0 {
+        return .None
+    }
+    let len = n.to_u64()
+    .Some(std.bytes.to_str(out[0..len]) catch { std.Malformed { .. } => return .None })
+}
+
+/// Native Windows "Save as" dialog for the cleaned-up output file.
+fn pick_output_file(start_dir: Option<str>, default_name: str) -> Option<str> needs { MrDialogSys } {
+    let out: [u8; 4096] = [0u8; 4096]
+    let n = MrDialogSys.save_media("Save cleaned file as", opt_view(start_dir), default_name, mut out)
+    if n <= 0 {
+        return .None
+    }
+    let len = n.to_u64()
+    .Some(std.bytes.to_str(out[0..len]) catch { std.Malformed { .. } => return .None })
+}
+
+fn reveal_in_folder(path: str) -> bool needs { MrDialogSys } {
+    MrDialogSys.reveal(path) > 0
+}
+
+// ---------------------------------------------------------------- drawing
+
+fn status_palette(phase: Phase) -> (ui.Color, ui.Color, ui.Color) {
+    if phase is .Working {
+        return (
+            ui.Color.srgb(224u8, 242u8, 255u8, 0.96),
+            ui.Color.srgb(152u8, 205u8, 240u8, 0.95),
+            ui.Color.srgb(8u8, 78u8, 138u8, 1.0),
+        )
+    }
+    if phase is .Done {
+        return (
+            ui.Color.srgb(222u8, 247u8, 229u8, 0.96),
+            ui.Color.srgb(126u8, 208u8, 155u8, 0.95),
+            ui.Color.srgb(9u8, 96u8, 50u8, 1.0),
+        )
+    }
+    if phase is .Error {
+        return (
+            ui.Color.srgb(255u8, 232u8, 230u8, 0.96),
+            ui.Color.srgb(240u8, 160u8, 152u8, 0.95),
+            ui.Color.srgb(150u8, 30u8, 24u8, 1.0),
+        )
+    }
+    (
+        ui.Color.srgb(232u8, 243u8, 252u8, 0.92),
+        ui.Color.srgb(186u8, 216u8, 238u8, 0.9),
+        ui.Color.srgb(30u8, 74u8, 108u8, 1.0),
+    )
+}
+
+/// Soft decorative bubbles painted behind the content: a wide translucent ring
+/// plus a thin white highlight arc near the top-left of each bubble.
+fn paint_bubbles(mut c: ui.canvas.Ctx, _t: ui.Time) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let a = ui.canvas.Pt.new(676.0, 44.0)
+    c.arc(a, 46.0, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 22.0, ink: ui.Color.with_alpha(white, 0.10), caps: ui.CAP_ROUND })
+    c.arc(a, 46.0, -2.9, -1.9, ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.with_alpha(white, 0.45), caps: ui.CAP_ROUND })
+    let b = ui.canvas.Pt.new(12.0, 372.0)
+    c.arc(b, 78.0, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 34.0, ink: ui.Color.with_alpha(white, 0.07), caps: ui.CAP_ROUND })
+    c.arc(b, 78.0, -2.8, -1.9, ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.with_alpha(white, 0.35), caps: ui.CAP_ROUND })
+    let d = ui.canvas.Pt.new(676.0, 472.0)
+    c.arc(d, 86.0, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 38.0, ink: ui.Color.with_alpha(white, 0.07), caps: ui.CAP_ROUND })
+    c.arc(d, 86.0, -2.8, -1.9, ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.with_alpha(white, 0.35), caps: ui.CAP_ROUND })
+    let e = ui.canvas.Pt.new(614.0, 16.0)
+    c.arc(e, 12.0, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 7.0, ink: ui.Color.with_alpha(white, 0.16), caps: ui.CAP_ROUND })
+    c.arc(e, 12.0, -2.8, -1.9, ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.with_alpha(white, 0.5), caps: ui.CAP_ROUND })
+    let f = ui.canvas.Pt.new(44.0, 478.0)
+    c.arc(f, 24.0, 0.0, 6.2831855, ui.canvas.StrokeStyle { width: 12.0, ink: ui.Color.with_alpha(white, 0.12), caps: ui.CAP_ROUND })
+    c.arc(f, 24.0, -2.8, -1.9, ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.with_alpha(white, 0.42), caps: ui.CAP_ROUND })
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let navy = ui.Color.srgb(12u8, 43u8, 68u8, 1.0)
+    let muted = ui.Color.srgb(79u8, 112u8, 138u8, 1.0)
+    let accent = ui.Color.srgb(8u8, 112u8, 196u8, 1.0)
+
+    let sky = ui.Color.srgb(9u8, 108u8, 198u8, 1.0)
+    let aqua = ui.Color.srgb(38u8, 190u8, 168u8, 1.0)
+    let root_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: sky, to: aqua, vertical: true })
+    })
+
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(28.0, ui.FACE_BOLD)
+        color: .Some(white)
+        shadow_blur: 6.0
+        shadow_dy: 2.0
+        shadow_alpha: 0.28
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.92))
+    })
+    let footer_st = v.style(ui.Style {
+        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center)
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.85))
+    })
+
+    let logo_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.srgb(150u8, 231u8, 255u8, 1.0)
+            to: ui.Color.srgb(9u8, 90u8, 186u8, 1.0)
+            vertical: true
+            rim_alpha: 0.6
+        })
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.85))
+        border_w: 2.0
+        corners: .Circle
+        radius: 29.0
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.30
+    })
+    let glyph_st = v.style(ui.Style {
+        font: ui.Font.aligned(30.0, ui.FACE_BOLD, .Center)
+        color: .Some(white)
+        shadow_blur: 3.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.35
+    })
+
+    let card_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.srgb(255u8, 255u8, 255u8, 0.97)
+            to: ui.Color.srgb(229u8, 246u8, 255u8, 0.94)
+            vertical: true
+        })
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.9))
+        border_w: 1.5
+        radius: 22.0
+        pad: ui.Insets.xy(24.0, 22.0)
+        shadow_blur: 28.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.26
+    })
+
+    let label_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        color: .Some(ui.Color.srgb(14u8, 74u8, 118u8, 1.0))
+    })
+    let hint_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(muted)
+    })
+
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(243u8, 251u8, 255u8, 1.0))
+        border: .Some(ui.Color.srgb(164u8, 206u8, 234u8, 1.0))
+        border_w: 1.5
+        radius: 11.0
+        pad: ui.Insets.xy(12.0, 0.0)
+        color: .Some(navy)
+        caret_ink: .Some(accent)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    let field_spec = ui.FieldSpec { h: .Fixed(42.0), style: field_st }
+
+    let browse_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.srgb(240u8, 250u8, 255u8, 1.0)
+            to: ui.Color.srgb(196u8, 227u8, 248u8, 1.0)
+            vertical: true
+        })
+        border: .Some(ui.Color.srgb(132u8, 185u8, 223u8, 1.0))
+        border_w: 1.2
+        radius: 11.0
+        color: .Some(ui.Color.srgb(8u8, 68u8, 116u8, 1.0))
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+        pad: ui.Insets.xy(10.0, 8.0)
+        shadow_blur: 4.0
+        shadow_dy: 1.5
+        shadow_alpha: 0.16
+    })
+    let small_btn_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.srgb(240u8, 250u8, 255u8, 1.0)
+            to: ui.Color.srgb(196u8, 227u8, 248u8, 1.0)
+            vertical: true
+        })
+        border: .Some(ui.Color.srgb(132u8, 185u8, 223u8, 1.0))
+        border_w: 1.2
+        radius: 10.0
+        color: .Some(ui.Color.srgb(8u8, 68u8, 116u8, 1.0))
+        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center)
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+
+    let start_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.srgb(124u8, 228u8, 92u8, 1.0)
+            to: ui.Color.srgb(22u8, 148u8, 72u8, 1.0)
+            vertical: true
+            rim_alpha: 0.5
+        })
+        border: .Some(ui.Color.srgb(212u8, 250u8, 178u8, 0.9))
+        border_w: 1.5
+        radius: 15.0
+        color: .Some(white)
+        font: ui.Font.aligned(16.5, ui.FACE_BOLD, .Center)
+        pad: ui.Insets.xy(18.0, 12.0)
+        shadow_blur: 12.0
+        shadow_dy: 5.0
+        shadow_alpha: 0.30
+        opacity: if s.running { 0.55 } else { 1.0 }
+    })
+
+    let (panel_bg, panel_border, panel_ink) = status_palette(s.phase)
+    let panel_st = v.style(ui.Style {
+        bg: .Some(panel_bg)
+        border: .Some(panel_border)
+        border_w: 1.0
+        radius: 13.0
+        pad: ui.Insets.xy(14.0, 11.0)
+    })
+    let status_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(panel_ink)
+    })
+
+    v.stack("backdrop", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.canvas("bubbles", ui.Size { w: 720.0, h: 500.0 }, paint_bubbles)
+        v.col("page", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(24.0, 20.0), justify: .SpaceBetween }) { mut v =>
+            v.col("top", ui.Box { gap: 14.0 }) { mut v =>
+            // ---- header
+            v.row("header", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+                v.col("logo", ui.Box { w: .Fixed(58.0), h: .Fixed(58.0), style: logo_st, align: .Center, justify: .Center }) { mut v =>
+                    v.text_box("glyph", "♪", .Hug, .Hug, glyph_st)
+                }
+                v.col("titles", ui.Box { gap: 2.0, justify: .Center }) { mut v =>
+                    v.text("title", "Music Remover", title_st)
+                    v.text("sub", "Take the music out of audio & video — keep the vocals.", sub_st)
+                }
+            }
+
+            // ---- main card
+            v.col("card", ui.Box { style: card_st, gap: 13.0 }) { mut v =>
+                v.col("input_group", ui.Box { gap: 6.0 }) { mut v =>
+                    v.text("input_label", "Input file", label_st)
+                    v.row("input_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.field("input", "Choose an audio or video file...", s.input, field_spec, { move text => .InputEdited(text) })
+                        v.button_box("browse_input", "Browse...", .Fixed(104.0), .Fixed(42.0), browse_st, .PickInput)
+                    }
+                }
+                v.col("output_group", ui.Box { gap: 6.0 }) { mut v =>
+                    v.text("output_label", "Save output to (optional)", label_st)
+                    v.row("output_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.field("output", "Automatic: saved next to the input", s.output, field_spec, { move text => .OutputEdited(text) })
+                        v.button_box("browse_output", "Save as...", .Fixed(104.0), .Fixed(42.0), browse_st, .PickOutput)
+                    }
+                    v.text("output_hint", output_hint(s.input.trim()), hint_st)
+                }
+
+                let start_label = if s.running { "Removing music..." } else { "Remove music" }
+                v.button_box("start", start_label, .Fill, .Fixed(54.0), start_st, .Start)
+
+                v.col("status_panel", ui.Box { style: panel_st }) { mut v =>
+                    v.row("status_row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        if s.running {
+                            ui.kit.spinner(mut v, "spin", 18.0, accent)
+                        }
+                        v.text_box("status_text", s.status, .Fill, .Hug, status_st)
+                        if s.phase is .Done && !s.result_path.is_empty() {
+                            v.button_styled("reveal", "Show in folder", small_btn_st, .RevealResult)
+                        }
+                    }
+                }
+            }
+            }
+
+            v.text("footer", "Your files stay on this PC. Powered by Demucs, ffmpeg and Blood.", footer_st)
+        }
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Start)
+    }
+}
+
+// ---------------------------------------------------------------- app
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    provide { ui.WindowHost, MrDialogSys } {
+        {
+            let state = State {
+                input: "",
+                output: "",
+                status: "Ready — choose a file, then press Remove music.",
+                phase: .Idle,
+                running: false,
+                status_file: "",
+                run_no: 0u64,
+                result_path: "",
+            }
+            ui.app.run("Music Remover", 720.0, 500.0, state, draw, |mut s, move msg, mut cmds| {
+                match move msg {
+                    .InputEdited(text) => {
+                        s.input = text
+                        if !s.running && (s.phase is .Done || s.phase is .Error) {
+                            s.phase = .Idle
+                            s.status = "Ready — choose a file, then press Remove music."
+                            s.result_path = ""
+                        }
+                    }
+                    .OutputEdited(text) => { s.output = text }
+                    .PickInput => {
+                        let start = start_dir_for(s.input, s.output)
+                        if pick_input_file(start) is .Some(path) {
+                            s.input = path
+                            s.output = ""
+                            s.result_path = ""
+                            if !s.running {
+                                s.phase = .Idle
+                                s.status = "Ready — choose a file, then press Remove music."
+                            }
+                        }
+                    }
+                    .PickOutput => {
+                        let start = start_dir_for(s.input, s.output)
+                        let name = if s.input.trim().is_empty() { "output.no-music.wav" } else { default_output_name(s.input.trim()) }
+                        if pick_output_file(start, name) is .Some(path) {
+                            s.output = path
+                        }
+                    }
+                    .Start => {
+                        if !s.running {
+                            let input = s.input.trim().clone()
+                            if input.is_empty() {
+                                s.phase = .Error
+                                s.status = "Choose an audio or video file first."
+                            } else {
+                                let run_no = s.run_no
+                                if start_worker(input, s.output, run_no) is .Some(status_path) {
+                                    s.run_no = run_no + 1u64
+                                    s.status_file = status_path
+                                    s.status = "Starting..."
+                                    s.phase = .Working
+                                    s.result_path = ""
+                                    s.running = true
+                                    cmds.after(std.time.millis(300), .Tick)
+                                } else {
+                                    s.status = "Could not start music_remover.exe. Keep it next to the GUI exe (or one folder up)."
+                                    s.phase = .Error
+                                    s.running = false
+                                }
+                            }
+                        }
+                    }
+                    .Tick => {
+                        if s.running {
+                            let read: Option<str> = try { .Some(std.sys.Fs.read_text(s.status_file)?) } catch {
+                                std.sys.IoError { .. } => .None,
+                                std.Malformed { .. } => .None,
+                            }
+                            if read is .Some(text) {
+                                let (finished, phase, message, output) = parse_status(text)
+                                if !message.is_empty() {
+                                    s.status = message
+                                }
+                                if finished {
+                                    s.running = false
+                                    s.phase = phase
+                                    if phase is .Done && !output.is_empty() {
+                                        s.result_path = output
+                                        s.status = "Done! Saved to ${s.result_path}"
+                                    }
+                                } else {
+                                    if phase is .Working {
+                                        s.phase = .Working
+                                    }
+                                    cmds.after(std.time.millis(300), .Tick)
+                                }
+                            }
+                        }
+                    }
+                    .RevealResult => {
+                        if !s.result_path.is_empty() {
+                            let _ = reveal_in_folder(s.result_path)
+                        }
+                    }
+                }
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+test "parse_status maps CLI lines to phase and message" {
+    let (done, phase, message, output) = parse_status("")
+    assert !done && phase is .Idle && message.is_empty() && output.is_empty()
+    let (done1, phase1, message1, _) = parse_status("phase=extracting\n")
+    assert !done1 && phase1 is .Working && message1 == "Extracting the audio track..."
+    let (done2, phase2, message2, _) = parse_status("phase=separating\nmodel=htdemucs\n")
+    assert !done2 && phase2 is .Working && message2.starts_with("Separating vocals from the music")
+    let (done3, phase3, message3, _) = parse_status("phase=writing\n")
+    assert !done3 && phase3 is .Working && message3 == "Writing the cleaned-up file..."
+    let (done4, phase4, message4, output4) = parse_status("phase=writing\ndone=ok\noutput=C:\\out.wav\n")
+    assert done4 && phase4 is .Done && message4 == "Done!" && output4 == "C:\\out.wav"
+    let (done5, phase5, message5, output5) = parse_status("done=error\nerror=boom\n")
+    assert done5 && phase5 is .Error && message5 == "Error: boom" && output5.is_empty()
+}
+
+test "dirname_of returns the containing folder (not empty on Windows)" {
+    assert dirname_of("C:\\Music\\song.wav") == "C:\\Music"
+    assert dirname_of("C:\\Users\\me\\Clips\\holiday.mov") == "C:\\Users\\me\\Clips"
+}
+
+test "default_output_name mirrors the CLI naming" {
+    assert default_output_name("C:\\Music\\song.mp3") == "song.no-music.wav"
+    assert default_output_name("C:\\Clips\\holiday.mov") == "holiday.no-music.mp4"
+    assert default_output_name("C:\\Music\\track") == "track.no-music.wav"
+    assert default_output_name("C:\\Music\\song.FLAC") == "song.no-music.wav"
+    assert output_hint("") == "Leave empty to save next to your input with \".no-music\" added."
+    assert output_hint("C:\\Music\\song.mp3") == "Leave empty to save as song.no-music.wav next to your input."
+}

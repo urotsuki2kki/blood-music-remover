@@ -1,0 +1,5 @@
+Package {
+    name: "music_remover"
+    version: "0.1.0"
+    entry: "music_remover.main"
+}
